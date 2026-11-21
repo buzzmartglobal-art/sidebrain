@@ -1,9 +1,10 @@
 // ==UserScript==
 // @name         Safari AI Sidebar（自用）
-// @description  网页右侧 Sidebrain：连接 Sidebrain 服务自动选模型，也保留自带 key / Ollama 高级通道
+// @description  网页右侧 AI 侧边栏：自带 key 跑 DeepSeek / OpenRouter / Gemini / Anthropic，按任务自动挑最省钱且够用的模型
 // @namespace    cola.local
-// @version      1.5.4
-// @edition      free
+// @version 0.31.0   // 2026-11-21 登录界面删除
+// 版次：构建脚本会把下面这行改成 'free'，生成免费版；'pro' 是全功能版
+// @edition      pro
 // @match        *://*/*
 // @grant        GM.xmlHttpRequest
 // @grant        GM.getValue
@@ -16,57 +17,19 @@
 /* 用法
  * 1) 装免费的 Userscripts（App Store, quoid 出品），Safari 设置里启用并「允许所有网站」
  * 2) 把本文件放进 Userscripts 目录，打开一次扩展弹窗让它加载
- * 3) 打开带 ?k=sb_xxx 的 Sidebrain 连接链接；令牌会安全存进 Userscripts 的 GM 存储
- * 4) 网页里按 ⌘⇧K 开侧边栏即可聊天；服务器会自动探活并选择可用地址
- * 5) 没有连接链接时，面板里的「连接 Sidebrain」会打开注册/登录说明
- * 6) 自带 key、旧网关和本地 Ollama 仍在齿轮 → 高级里，默认折叠
+ * 3) 网页里按 ⌘⇧K 开侧边栏，点齿轮填 key（至少填一个）
+ * 4) 模型选「自动」即可：短问题走便宜模型，长文/硬推理自动升级
  */
 (() => {
   'use strict';
   if (window.top !== window.self) return;
-
-  let cleanupMount = () => {};
-  let keepAliveTimer = null;
-  let unloading = false;
-
-  function mount() {
-    cleanupMount();
-    const staleHost = document.getElementById('__cola_ai_host__');
-    if (staleHost) staleHost.remove();
-
-    const abort = new AbortController();
-    const timers = new Set();
-    const intervals = new Set();
-    const setTimeout = (fn, ms, ...args) => {
-      const id = window.setTimeout((...cbArgs) => {
-        timers.delete(id);
-        fn(...cbArgs);
-      }, ms, ...args);
-      timers.add(id);
-      return id;
-    };
-    const clearTimeout = id => {
-      timers.delete(id);
-      window.clearTimeout(id);
-    };
-    const setInterval = (fn, ms, ...args) => {
-      const id = window.setInterval(fn, ms, ...args);
-      intervals.add(id);
-      return id;
-    };
-    cleanupMount = () => {
-      abort.abort();
-      timers.forEach(id => window.clearTimeout(id));
-      intervals.forEach(id => window.clearInterval(id));
-      timers.clear();
-      intervals.clear();
-    };
+  if (document.getElementById('__cola_ai_host__')) return;
 
   // ---------- 配置 ----------
   const DEFAULTS = {
     hosted: true,                              // 默认走我们自己的服务器：用户不填 key、不选模型
     sbToken: '',                               // 注册后由服务端发的一次性令牌
-    serverBase: 'https://coodi-mac-mini.tail5bebf0.ts.net:8444',
+    serverBase: 'http://127.0.0.1:8792',
     deepseekKey: '',
     openrouterKey: '',
     subChatGPT: false,
@@ -80,7 +43,7 @@
     anthropicModel: 'claude-sonnet-4-5',
     ollamaModel: 'gemma4:e4b-it-q4_K_M',
     ollamaUrl: 'http://localhost:11434',
-    gatewayUrl: 'https://coodi-mac-mini.tail5bebf0.ts.net:8444',
+    gatewayUrl: 'http://127.0.0.1:8791',
     panelWidth: 400,
     cacheEnabled: false,
     tinySpend: true,
@@ -117,40 +80,15 @@
   const PAGE_LIMIT = 24000;
   const HISTORY_TURNS = 8;
 
-  const EDITION = 'free';
+  const EDITION = 'pro';            // 构建脚本会把这里改成 'free'
   const IS_PRO = EDITION === 'pro';
   // 2026-11-20 订阅功能取消：PRO_ON 恒为 true，所有功能永久开放
-  let PRO_ON = true;   // 2026-11-20 George：订阅功能取消，全部功能永久开放
+  let PRO_ON = true;   // 2026-11-20：订阅功能取消，全部功能永久开放
   let TRIAL = null;
   let CFG = { ...DEFAULTS };
   let MODEL_CHOICE = 'auto-b';
   let busy = false;
   const history = []; // {role, content}
-
-  function safeHTML(el, html, position) {
-    if (position === 'beforeend') {
-      const holder = document.createElement('div');
-      safeHTML(holder, html);
-      while (holder.firstChild) el.appendChild(holder.firstChild);
-      return;
-    }
-    try {
-      el.innerHTML = html;
-      return;
-    } catch (_) {}
-    try {
-      const policy = trustedTypes.createPolicy('sidebrain-fallback', { createHTML: s => s });
-      el.innerHTML = policy.createHTML(html);
-      return;
-    } catch (_) {}
-    try {
-      el.setHTMLUnsafe(html);
-    } catch (_) {
-      // Outlook restricts policy names and also applies TrustedHTML enforcement to setHTMLUnsafe.
-      const policy = trustedTypes.createPolicy('default', { createHTML: s => s });
-      el.setHTMLUnsafe(policy.createHTML(html));
-    }
-  }
 
   // ---------- 路由：任务 → 模型 ----------
   const HARD = /(代码|重构|报错|异常|堆栈|算法|证明|推导|架构|设计模式|调试|性能|复杂度|正则|SQL|debug|refactor|stack ?trace|algorithm|prove|architect)/i;
@@ -359,63 +297,15 @@
   // ---------- 托管模式：请求只发给我们的服务器 ----------
   const hostedOn = () => !!(CFG.hosted && CFG.sbToken);
   const SERVER = () => (CFG.serverBase || DEFAULTS.serverBase).replace(/\/+$/, '');
-  const TS_BASE = 'https://coodi-mac-mini.tail5bebf0.ts.net:8444';
-  const LOCAL_BASE = 'http://127.0.0.1:8792';
-  const ENDPOINT_URL = 'https://buzzmartglobal-art.github.io/sidebrain/endpoint.json';
-  let baseReady = null;
 
-  async function alive(base, timeout = 4500) {
-    try {
-      const r = await gm({ method: 'GET', url: base.replace(/\/+$/, '') + '/health', timeout });
-      return r.status >= 200 && r.status < 300;
-    } catch (_) { return false; }
-  }
-
-  async function endpointCandidates() {
-    const out = [];
-    const push = value => {
-      const u = String(value || '').replace(/\/+$/, '');
-      if (/^https?:\/\//.test(u) && !out.includes(u)) out.push(u);
-    };
-    push(TS_BASE);
-    push(LOCAL_BASE);
-    try {
-      const r = await gm({ method: 'GET', url: ENDPOINT_URL + '?t=' + Date.now(), timeout: 6000 });
-      const j = JSON.parse(r.responseText || '{}');
-      push(j.serverBase);
-      if (Array.isArray(j.recent)) j.recent.forEach(push);
-    } catch (_) {}
-    return out;
-  }
-
-  function ensureBase(force = false) {
-    if (force) baseReady = null;
-    if (!baseReady) baseReady = (async () => {
-      const candidates = await endpointCandidates();
-      for (const base of candidates) {
-        if (await alive(base)) {
-          CFG.serverBase = base;
-          paintConnection();
-          return base;
-        }
-      }
-      CFG.serverBase = candidates[0] || DEFAULTS.serverBase;
-      paintConnection();
-      return CFG.serverBase;
-    })();
-    return baseReady;
-  }
-
-  async function serverCall(pathname, { method = 'GET', body = null, timeout = 90000, retry = true } = {}) {
-    const base = await ensureBase();
-    try {
-      const r = await gm({
+  function serverCall(pathname, { method = 'GET', body = null, timeout = 90000 } = {}) {
+    return gm({
       method,
-      url: base + pathname,
+      url: SERVER() + pathname,
       headers: { 'Content-Type': 'application/json', 'bypass-tunnel-reminder': '1', ...(CFG.sbToken ? { Authorization: 'Bearer ' + CFG.sbToken } : {}) },
       data: body ? JSON.stringify(body) : undefined,
       timeout,
-      });
+    }).then(r => {
       let j = {};
       try { j = JSON.parse(r.responseText); } catch (_) {}
       if (r.status >= 200 && r.status < 300) return j;
@@ -423,19 +313,18 @@
       e.status = r.status;
       e.body = j;
       throw e;
-    } catch (e) {
-      if (retry && (!e.status || e.status >= 500)) {
-        baseReady = null;
-        const next = await ensureBase(true);
-        if (next && next !== base) return serverCall(pathname, { method, body, timeout, retry: false });
-      }
-      if (!e.status) throw new Error('连不上服务器（' + base + '）');
-      throw e;
-    }
+    }, () => { throw new Error('连不上服务器（' + SERVER() + '）'); });
   }
 
   // 服务器地址：优先用说明文件里的（我们换地址时不用让用户重装）
-  async function resolveEndpoint() { await ensureBase(); return true; }
+  async function resolveEndpoint() {
+    try {
+      const r = await gm({ url: 'https://buzzmartglobal-art.github.io/sidebrain/endpoint.json?t=' + Date.now(), method: 'GET', timeout: 6000 });
+      const j = JSON.parse(r.responseText);
+      if (j && j.serverBase) { CFG.serverBase = String(j.serverBase).replace(/\/+$/, ''); return true; }
+    } catch (_) {}
+    return false;
+  }
 
   async function ensureAccount() {
     if (CFG.sbToken) {
@@ -454,9 +343,9 @@
     const st = $('acct-state'); if (!st) return;
     const mail = $('acct-mail-row'), go = $('acct-go'), sub = $('acct-sub-row'), out = $('acct-out');
     if (ACCT && ACCT.plan === 'invalid') {
-      safeHTML(st,  LANG === 'zh'
+      st.innerHTML = LANG === 'zh'
         ? '这台设备的登录失效了。<br><span style="opacity:.65">填回原来的邮箱就能接上，全部功能免费开放。</span>'
-        : 'Sign-in on this device expired.<br><span style="opacity:.65">Re-enter the same email to reconnect — trial days are kept.</span>');
+        : 'Sign-in on this device expired.<br><span style="opacity:.65">Re-enter the same email to reconnect — everything is free.</span>';
       if (mail) mail.style.display = 'flex';
       if (go) { go.style.display = 'block'; go.textContent = LANG === 'zh' ? '用邮箱重新连接' : 'Reconnect with email'; }
       if (sub) sub.style.display = 'none';
@@ -465,37 +354,29 @@
     }
     if (ACCT && ACCT.plan !== 'none') {
       const zh = LANG === 'zh';
-      const text = (zh ? `免费使用 ✓ · ${ACCT.email}` : `Free ✓ · ${ACCT.email}`);
-      safeHTML(st,  text + (zh ? `<br><span style="opacity:.65">今天用了 ${ACCT.usedToday || 0} 次</span>` : `<br><span style="opacity:.65">${ACCT.usedToday || 0} today</span>`));
+      const text = ACCT.plan === 'active'
+        ? (zh ? `免费使用 ✓ · ${ACCT.email}` : `Free ✓ · ${ACCT.email}`)
+        : (zh ? `免费使用 ✓ · ${ACCT.email}` : `Free ✓ · ${ACCT.email}`);
+      st.innerHTML = text + (zh ? `<br><span style="opacity:.65">今天用了 ${ACCT.usedToday || 0} 次</span>` : `<br><span style="opacity:.65">${ACCT.usedToday || 0} today</span>`);
       if (mail) mail.style.display = 'none';
       if (go) go.style.display = 'none';
-      if (sub) sub.style.display = 'none';
+      if (sub) sub.style.display = ACCT.plan === 'active' ? 'none' : 'flex';
       if (out) out.style.display = 'block';
     } else {
-      st.textContent = LANG === 'zh' ? '填邮箱连接服务器即可，全部功能免费开放，不用挑模型。' : 'Enter your email to connect. Everything is free and open — no model picking.';
+      st.textContent = LANG === 'zh' ? '填个邮箱就能开始，现在完全免费，不用信用卡、不用挑模型。' : 'Enter your email to start. Completely free, no card, no model picking.';
       if (mail) mail.style.display = 'flex';
-      if (go) { go.style.display = 'block'; go.textContent = LANG === 'zh' ? '连接服务器' : 'Connect'; }
+      if (go) { go.style.display = 'block'; go.textContent = LANG === 'zh' ? '开始用 · 完全免费' : 'Start · completely free'; }
       if (sub) sub.style.display = 'none';
       if (out) out.style.display = 'none';
     }
   }
 
-  function paintConnection() {
-    const card = $('connect-card'), base = $('connect-base');
-    if (!card) return;
-    card.classList.toggle('on', !hostedOn());
-    if (base) base.textContent = SERVER();
-    if (input) input.disabled = !hostedOn();
-    if (sendBtn) sendBtn.disabled = !hostedOn() || busy;
-  }
-
   async function refreshAcct() {
     try {
       ACCT = await ensureAccount();
-      if (ACCT) ACCT.plan = ACCT.plan || 'trial';
+      if (ACCT) ACCT.plan = ACCT.plan || 'free';
     } catch (_) { ACCT = null; }
     paintAcct();
-    paintConnection();
     // 顶栏：连上服务器之后就不让用户挑模型
     const sel = $('model'), hm = $('hmode');
     const adv = $('adv');
@@ -503,7 +384,7 @@
     if (hostedOn() && ACCT) {
       sel.style.display = 'none';
       hm.style.display = 'inline-block';
-      hm.textContent = LANG === 'zh' ? '自动 · 免费' : 'Auto · Free';
+      hm.textContent = ACCT.plan === 'active' ? '自动 · 免费' : '自动 · 免费';
     } else {
       sel.style.display = '';
       hm.style.display = 'none';
@@ -837,9 +718,24 @@
   host.id = '__cola_ai_host__';
   host.style.cssText = 'all:initial;position:fixed;inset:0 auto 0 auto;right:0;z-index:2147483647;pointer-events:none;';
   const root = host.attachShadow({ mode: 'open' });
-  (document.documentElement || document.body).appendChild(host);
+  // 有些扩展（比如 iOS 的 Userscripts）会在文档还没建好时就注入，这时
+  // documentElement / body 都还是 null，直接 append 会抛 TypeError、整个脚本就死了。
+  (function mountHost() {
+    const parent = document.documentElement || document.body;
+    if (parent) { parent.appendChild(host); return; }
+    let tries = 0;
+    const timer = setInterval(() => {
+      const p = document.documentElement || document.body;
+      if (p) { p.appendChild(host); clearInterval(timer); }
+      else if (++tries > 600) clearInterval(timer);   // 最多等 12 秒
+    }, 20);
+    document.addEventListener('DOMContentLoaded', () => {
+      const p = document.documentElement || document.body;
+      if (p && !host.isConnected) p.appendChild(host);
+    }, { once: true });
+  })();
 
-  safeHTML(root,  `
+  root.innerHTML = `
 <style>
   :host, * { box-sizing: border-box; }
   .wrap { position: fixed; top: 0; right: 0; bottom: 0; display: flex; font: 13px/1.6 -apple-system, "SF Pro Text", "PingFang SC", sans-serif; pointer-events: none; }
@@ -887,9 +783,16 @@
   textarea:focus { border-color: #4a6fa5; }
   .send { background: #3b6fd4; border: none; color: #fff; border-radius: 8px; padding: 8px 12px; cursor: pointer; }
   .send:disabled { opacity: .45; cursor: default; }
-  .fab { position: fixed; right: 14px; bottom: 90px; width: 38px; height: 38px; border-radius: 50%; border: 1px solid #3a4150; background: #1c2027ee; color: #cfd6e4; cursor: pointer; pointer-events: auto; font-size: 15px; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 14px rgba(0,0,0,.25); }
+  .fab { position: fixed; right: 16px; bottom: 88px; width: max-content; max-width: 220px; height: 40px; padding: 0 15px 0 7px; border-radius: 20px; border: 0; background: linear-gradient(140deg,#5b8cff,#8b5cf6); color: #fff; cursor: pointer; pointer-events: auto; font: 600 13px/1 -apple-system, "PingFang SC", sans-serif; display: flex; align-items: center; gap: 7px; box-shadow: 0 8px 22px rgba(91,140,255,.42); }
+  .fab .lab { white-space: nowrap; letter-spacing: .1px; }
+  /* 装好第一次进门给一句话，不然谁都找不到右下角那东西 */
+  .fabhint { position: fixed; right: 16px; bottom: 138px; max-width: 240px; background: #1c2027f2; color: #dbe3f0;
+             border: 1px solid #333c4a; border-radius: 11px; padding: 8px 11px; font-size: 12.5px; line-height: 1.5;
+             box-shadow: 0 8px 20px rgba(0,0,0,.32); pointer-events: none; opacity: 0; transition: opacity .25s; }
+  .fabhint.on { opacity: 1; }
   .fab:hover { background: #262d38; }
-  .fab svg { width: 62%; height: 62%; display: block; }
+  .fab svg { width: 22px; height: 22px; display: block; flex: none; }
+  .mob .fab svg { width: 62%; height: 62%; }
   .fab.grab { transition: none; }
   /* —— 手机：小精灵 + 底部抽屉 —— */
   .mob .wrap { top: auto; left: 0; right: 0; bottom: 0; height: 90dvh; align-items: flex-end; }
@@ -902,9 +805,13 @@
   .mob .bar { padding: 15px 12px 10px; }
   .mob .composer { padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 10px); }
   .mob .msgs { padding-bottom: 4px; }
+  /* 首次使用：从书签/快捷指令注入时，没有账号就先问一个邮箱 */
+  /* 2026-11-21：登录层 .gate/.gcard 已随登录界面一起删除 */
   .mob #msgs { font-size: 14.5px; }
   .mob .row textarea, .mob textarea { font-size: 15.5px; }
-  .mob .fab { width: 54px; height: 54px; border-radius: 50%; color: #fff; border: 0;
+  .mob .fab { width: 54px; height: 54px; padding: 0; border-radius: 50%; color: #fff; border: 0; gap: 0; }
+  .mob .fab .lab { display: none; }
+  .mob .fabhint { display: none; }
     background: linear-gradient(140deg, #5b8cff, #8b5cf6);
     box-shadow: 0 10px 26px rgba(91,140,255,.45), 0 2px 8px rgba(0,0,0,.4);
     touch-action: none; z-index: 2147483646; }
@@ -979,12 +886,6 @@
   .memp-foot { padding: 8px 12px; border-top: 1px solid #2a2e36; display: flex; gap: 8px; align-items: center; }
   .memp-empty { padding: 24px 12px; text-align: center; color: #6b7484; font-size: 12px; line-height: 1.7; }
   .hint b { color: #93a0b5; }
-  .connect { margin: 12px; padding: 18px; border: 1px solid #303846; border-radius: 14px; background: linear-gradient(145deg,#1c222c,#171a20); display: none; gap: 10px; flex-direction: column; }
-  .connect.on { display: flex; }
-  .connect h2 { margin: 0; font-size: 16px; color: #eef3fb; }
-  .connect p { margin: 0; color: #aab4c4; line-height: 1.65; }
-  .connect .base { color: #738096; font: 10.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace; overflow-wrap: anywhere; }
-  .connect a { align-self: flex-start; color: #fff; background: #3b6fd4; border-radius: 8px; padding: 8px 13px; text-decoration: none; font-weight: 600; }
 </style>
 <div class="wrap">
   <div class="panel hidden" id="panel">
@@ -1074,6 +975,7 @@
         <div class="hint" id="acct-state">还没连上服务器。</div>
         <div class="row" id="acct-mail-row"><label>邮箱，或已连设备上的连接码（sb_ 开头）</label><input id="acct-mail" type="text" autocapitalize="off" spellcheck="false" placeholder="you@example.com / sb_xxxxxxxx"></div>
         <button class="send" id="acct-go">连接服务器</button>
+        
         <button class="send" id="acct-out" style="display:none;background:#3a4048">断开这台设备</button>
       </div>
       <details id="adv" style="margin-top:10px">
@@ -1140,12 +1042,6 @@
         </div>
       </details>
     </div>
-    <div class="connect" id="connect-card">
-      <h2>连接 Sidebrain</h2>
-      <p>登录后即可在任何网页里使用 Sidebrain。连接链接会自动保存登录令牌，不需要填写 API key。</p>
-      <a href="https://buzzmartglobal-art.github.io/sidebrain/safari-app-install.html" target="_blank" rel="noopener">打开注册 / 登录说明</a>
-      <div class="base">当前服务器：<span id="connect-base">探测中…</span></div>
-    </div>
     <div class="msgs" id="msgs"></div>
     <div class="composer">
       <div class="att" id="att"></div>
@@ -1158,6 +1054,7 @@
       </div>
     </div>
   </div>
+  <div class="fabhint" id="fabhint"></div>
   <button class="fab" id="fab" title="AI 笔记助手 (⌘⇧K)">
     <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
       <path d="M16 3.6c-1.1 0-1.9.5-2.3 1.4L12.4 8c-.3.7-1 1.2-1.8 1.2H7.8c-2 0-3.2 2.2-2.2 3.9l1.5 2.5c.4.7.4 1.5 0 2.2l-1.5 2.5c-1 1.7.2 3.9 2.2 3.9h2.8c.8 0 1.5.5 1.8 1.2l1.3 3c.4.9 1.2 1.4 2.3 1.4s1.9-.5 2.3-1.4l1.3-3c.3-.7 1-1.2 1.8-1.2h2.8c2 0 3.2-2.2 2.2-3.9l-1.5-2.5c-.4-.7-.4-1.5 0-2.2l1.5-2.5c1-1.7-.2-3.9-2.2-3.9h-2.8c-.8 0-1.5-.5-1.8-1.2l-1.3-3c-.4-.9-1.2-1.4-2.3-1.4z" fill="rgba(255,255,255,.22)"/>
@@ -1166,8 +1063,9 @@
       <path d="M12.8 19.6c.9 1.1 2 1.6 3.2 1.6s2.3-.5 3.2-1.6" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/>
     </svg>
     <span class="dot"></span>
+    <span class="lab">Sidebrain</span>
   </button>
-</div>`);
+</div>`;
 
 
   // ---------- 双语：跟着浏览器语言走（zh 中文，其它英文） ----------
@@ -1352,7 +1250,7 @@
   function bubble(role, text, tag) {
     const d = document.createElement('div');
     d.className = `m ${role}`;
-    safeHTML(d,  role === 'a' ? md(text) : esc(text));
+    d.innerHTML = role === 'a' ? md(text) : esc(text);
     if (tag) {
       const t = document.createElement('div');
       t.className = 'tag';
@@ -1379,18 +1277,44 @@
     }
   }
 
-  function speak(t, btn) {
+  // 一个人的嗓子：先请服务端的真人噪音（ElevenLabs / Gemini），拿不到才用浏览器自带的
+  let SPK_AUD = null;
+  function stopSpeak(btn) {
+    try { if (SPK_AUD) { SPK_AUD.pause(); SPK_AUD = null; } } catch (_) {}
+    try { window.speechSynthesis && window.speechSynthesis.cancel(); } catch (_) {}
+    if (btn) btn.classList.remove('on');
+  }
+  function speakBrowser(t, btn) {
     if (!window.speechSynthesis) return;
-    if (window.speechSynthesis.speaking) {
-      window.speechSynthesis.cancel();
-      btn.classList.remove('on');
-      return;
-    }
-    const u = new SpeechSynthesisUtterance(t.replace(/```[\s\S]*?```/g, '（代码块）').slice(0, 4000));
-    u.lang = 'zh-CN'; u.rate = 1.05;
+    const u = new SpeechSynthesisUtterance(t);
+    u.lang = /[\u4e00-\u9fa5]/.test(t) ? 'zh-CN' : 'en-US';
+    u.rate = 1.05;
     u.onend = () => btn.classList.remove('on');
     btn.classList.add('on');
     window.speechSynthesis.speak(u);
+  }
+  function speak(t, btn) {
+    const plain = t.replace(/```[\s\S]*?```/g, '（代码块）').slice(0, 4000);
+    if (SPK_AUD || (window.speechSynthesis && window.speechSynthesis.speaking)) { stopSpeak(btn); if (btn.classList.contains('on')) return; }
+    if (!hostedOn() || !/^https?:/.test(SERVER())) { speakBrowser(plain, btn); return; }
+    const text = plain.replace(/\s+/g, ' ').trim().slice(0, 480);
+    if (!text) return;
+    gm({
+      method: 'POST',
+      url: SERVER() + '/tts',
+      headers: { 'Content-Type': 'application/json', 'bypass-tunnel-reminder': '1', ...(CFG.sbToken ? { Authorization: 'Bearer ' + CFG.sbToken } : {}) },
+      data: JSON.stringify({ text }),
+      responseType: 'arraybuffer',
+      timeout: 30000,
+    }).then(r => {
+      if (r.status !== 200 || !r.response || r.response.byteLength < 800) throw new Error('tts');
+      const url = URL.createObjectURL(new Blob([r.response], { type: 'audio/wav' }));
+      SPK_AUD = new Audio(url);
+      SPK_AUD.onended = () => { btn.classList.remove('on'); URL.revokeObjectURL(url); SPK_AUD = null; };
+      SPK_AUD.onerror = () => { btn.classList.remove('on'); URL.revokeObjectURL(url); SPK_AUD = null; };
+      btn.classList.add('on');
+      return SPK_AUD.play();
+    }).catch(() => speakBrowser(plain, btn));
   }
 
   function estCost(ch, inChars, outChars) {
@@ -1541,12 +1465,12 @@
       .sort((a, b) => b.n - a.n)
       .slice(0, 12);
     if (!rows.length) {
-      safeHTML(box,  '<span style="opacity:.6">还没有反馈。点回答下面的 👍/👎，这里会显示每条通道在你手里得分。</span>');
+      box.innerHTML = '<span style="opacity:.6">还没有反馈。点回答下面的 👍/👎，这里会显示每条通道在你手里得分。</span>';
       return;
     }
-    safeHTML(box,  rows.map(r =>
+    box.innerHTML = rows.map(r =>
       `${r.kind} · ${r.ch}　👍${r.up} 👎${r.n - r.up}　得分 ${r.score.toFixed(2)}`
-    ).join('<br>'));
+    ).join('<br>');
   }
 
   function sendFeedback(meta) {
@@ -1675,7 +1599,32 @@
     }
   }
 
-  function openPanel() { busy = false; paintConnection(); panel.classList.remove('hidden'); fab.style.display = 'none'; if (hostedOn()) input.focus(); }
+  // 第一次装好，右下角那个东西必须被看见一次
+  async function firstHint() {
+    if (MOBILE) return;
+    try {
+      if (await GM.getValue('hintShown', false)) return;
+    } catch (_) {}
+    const h = $('fabhint');
+    if (!h) return;
+    h.textContent = LANG === 'zh' ? '点这里就能问这一页 · ⌘⇧K' : 'Tap here to ask about this page · ⌘⇧K';
+    h.classList.add('on');
+    let done = false;
+    const off = () => {
+      if (done) return;
+      done = true;
+      h.classList.remove('on');
+      try { GM.setValue('hintShown', true); } catch (_) {}
+    };
+    setTimeout(off, 9000);
+    fab.addEventListener('click', off, { once: true });
+  }
+
+  function openPanel() {
+    busy = false; sendBtn.disabled = false;
+    panel.classList.remove('hidden'); fab.style.display = 'none'; input.focus();
+    // 2026-11-21：登录界面已删除，这里不再弹任何东西
+  }
   function closePanel() { panel.classList.add('hidden'); fab.style.display = 'flex'; }
   fab.onclick = openPanel;
 
@@ -1723,7 +1672,7 @@
     if (!selbub) {
       selbub = document.createElement('div');
       selbub.className = 'selbub';
-      safeHTML(selbub,  '<b>✦</b> 存进笔记');
+      selbub.innerHTML = '<b>✦</b> 存进笔记';
       selbub.addEventListener('touchstart', e => { e.preventDefault(); saveSelection(); }, { passive: false });
       selbub.addEventListener('click', e => { e.preventDefault(); saveSelection(); });
       root.appendChild(selbub);
@@ -1798,16 +1747,16 @@
         showSelBub(r.left + r.width / 2, r.bottom, rects.length ? rects[0].top : r.top);
       }, 260);
     };
-    document.addEventListener('selectionchange', onSel, { signal: abort.signal });
-    document.addEventListener('touchend', () => setTimeout(onSel, 60), { passive: true, signal: abort.signal });
-    document.addEventListener('scroll', hideSelBub, { passive: true, capture: true, signal: abort.signal });
+    document.addEventListener('selectionchange', onSel);
+    document.addEventListener('touchend', () => setTimeout(onSel, 60), { passive: true });
+    document.addEventListener('scroll', hideSelBub, { passive: true, capture: true });
     // 点面板外收起气泡
     document.addEventListener('touchstart', e => {
       if (selbub && selbub.classList.contains('on') && !selbub.contains(e.target)) hideSelBub();
-    }, { passive: true, signal: abort.signal });
+    }, { passive: true });
   }
   $('close').onclick = closePanel;
-  $('clear').onclick = () => { history.length = 0; safeHTML(msgs,  ''); };
+  $('clear').onclick = () => { history.length = 0; msgs.innerHTML = ''; };
 
   $('gear').onclick = () => {
     $('settings').classList.toggle('on');
@@ -1842,7 +1791,17 @@
       timeout: 12000,
     });
   }
-  paintConnection();
+  // 第一次用（一个 key 都没填）就把设置打开，并告诉他要做什么
+  const hasAnyKey = () => !!(CFG.deepseekKey || CFG.geminiKey || CFG.groqKey || CFG.openrouterKey || CFG.anthropicKey);
+  // 第一次用：托管模式只让他填一个邮箱；自己带 key 的老用户不打扰
+  if (CFG.hosted && !CFG.sbToken) {
+    setTimeout(() => {
+      $('settings').classList.add('on');
+      bubble('a', LANG === 'zh'
+        ? '第一次用，只有一步：**填个邮箱**就开通了，完全免费。\n\n不用信用卡，不用挑模型，不用申请任何 key —— 用哪家模型由服务器决定，坏了自己往下切。'
+        : 'One step to start: **enter your email**. It\'s free.\n\nNo card, no model picking, no API keys. The server chooses the model and falls back on its own if one breaks.');
+    }, 900);
+  }
   setTimeout(refreshTrial, 600);
   bindAttach();
   bindNotes();
@@ -1865,7 +1824,7 @@
       e.preventDefault();
       panel.classList.contains('hidden') ? openPanel() : closePanel();
     }
-  }, { capture: true, signal: abort.signal });
+  }, true);
 
   // 拖动改宽
   (() => {
@@ -1879,10 +1838,10 @@
       const w = Math.min(Math.max(startW + (startX - e.clientX), 300), Math.min(760, window.innerWidth - 200));
       panel.style.setProperty('--w', w + 'px');
       CFG.panelWidth = w;
-    }, { signal: abort.signal });
+    });
     window.addEventListener('mouseup', () => {
       if (dragging) { dragging = false; GM.setValue('cfg', CFG); }
-    }, { signal: abort.signal });
+    });
   })();
 
   // 模型选择持久化
@@ -1921,11 +1880,11 @@
   function showAck(which, box) {
     const el = $('ack');
     el.style.display = 'block';
-    safeHTML(el,  `你正在开启「${which === 'chatgpt' ? 'ChatGPT' : 'Claude'} 订阅额度」通道。<br>` +
+    el.innerHTML = `你正在开启「${which === 'chatgpt' ? 'ChatGPT' : 'Claude'} 订阅额度」通道。<br>` +
       `本工具只调用你本机已登录的官方命令行工具，不保存任何凭证；额度怎么用、是否符合你与模型商的协议，由你自己判断并承担。<br>` +
       `<span style="opacity:.7">模型商可能随时关闭这类用法，届时会自动改用你的 API key 或本地模型。</span><br><br>` +
       `<button class="send" id="ack-yes" style="padding:5px 10px;font-size:12px">我了解，自己承担</button> ` +
-      `<button class="send" id="ack-no" style="padding:5px 10px;font-size:12px;background:#3a4048">先算了</button>`);
+      `<button class="send" id="ack-no" style="padding:5px 10px;font-size:12px;background:#3a4048">先算了</button>`;
     $('ack-yes').onclick = () => {
       CFG.subAck = Object.assign({}, CFG.subAck, { [which]: true });
       GM.setValue('cfg', CFG);
@@ -1942,20 +1901,27 @@
   });
   $('aver').textContent = '0.23.1';
 
-  // ---------- 试用 / 许可证 ----------
+  // ---------- 许可证（订阅已取消，只留一行状态文案）----------
   function paintLic(st) {
     const hint = $('lic-hint');
     if (!hint) return;
-    if (!IS_PRO) { return; }   // 2026-11-20: 许可证行已随订阅功能一起移除
-    safeHTML(hint,  '全部功能免费开放（记忆 · 自动路由 · 多通道）');
+    hint.innerHTML = '全部功能免费开放（记忆 · 自动路由 · 多通道）';
     hint.style.color = '#7fb08a';
   }
 
   async function refreshTrial() {
     if (!IS_PRO) return;
-    TRIAL = { state: 'free' };
-    PRO_ON = true;
-    paintLic(TRIAL);
+    // 2026-11-20：不再问网关要 /license，一切照常开放
+    TRIAL = { state: 'free' }; PRO_ON = true; paintLic(TRIAL); return;
+    try {
+      const r = await gm({ method: 'GET', url: `${CFG.gatewayUrl}/license`, timeout: 6000 });
+      const j = JSON.parse(r.responseText);
+      TRIAL = j;
+      PRO_ON = j.state !== 'expired';
+      paintLic(j);
+    } catch (e) {
+      paintLic(null);
+    }
   }
 
   if (IS_PRO) paintLic({ state: 'free' });
@@ -2011,12 +1977,12 @@
     const meta = isChat
       ? `${kind}${memEsc(it.channel || '本机')} · ${memDate(it.ts)} · ${it.chars} 字`
       : `${kind}${memEsc(it.domain)} · ${memDate(it.ts)} · ${it.chars} 字`;
-    safeHTML(el,
+    el.innerHTML =
       `<div class="memp-main">` +
         `<div class="memp-title" title="${memEsc(it.title || it.url)}">${memEsc(it.title || '(无标题)')}${isChat ? ' <span class="memp-caret">⌄</span>' : ''}</div>` +
         `<div class="memp-meta">${meta}</div>` +
         (it.excerpt ? `<div class="memp-ex">${memEsc(it.excerpt)}</div>` : '') +
-      `</div>`);
+      `</div>`;
     const del = document.createElement('button');
     del.className = 'memp-del';
     del.textContent = '删除';
@@ -2046,11 +2012,11 @@
       detail.className = 'memp-detail';
       const lvl = it.level ? ` · 难度 ${it.level}` : '';
       const kindName = { simple: '简单', code: '代码', writing: '写作', hard: '硬' }[it.kind] || it.kind || '';
-      safeHTML(detail,
+      detail.innerHTML =
         `<div class="memp-d-q">${memEsc(it.q || it.title)}</div>` +
         `<div class="memp-d-a">${memEsc(it.a || it.excerpt || '')}</div>` +
         `<div class="memp-d-meta">${memEsc(it.channel || '')} · ${memEsc(kindName + lvl)} · ${it.ms ? '耗时 ' + (it.ms / 1000).toFixed(1) + 's · ' : ''}${it.chars} 字` +
-        (it.url ? ` · <span class="memp-d-open">打开当时的页面</span>` : '') + `</div>`);
+        (it.url ? ` · <span class="memp-d-open">打开当时的页面</span>` : '') + `</div>`;
       detail.style.display = 'none';
       el.appendChild(detail);
       const openLink = detail.querySelector('.memp-d-open');
@@ -2074,16 +2040,16 @@
 
   async function memLoad(reset) {
     const list = $('mem-list');
-    if (reset) { MEM_OFFSET = 0; safeHTML(list,  ''); }
+    if (reset) { MEM_OFFSET = 0; list.innerHTML = ''; }
     const q = ($('mem-q').value || '').trim();
-    safeHTML(list, '<div class="memp-empty" id="mem-loading">读取中…</div>', 'beforeend');
+    list.insertAdjacentHTML('beforeend', '<div class="memp-empty" id="mem-loading">读取中…</div>');
     try {
       const j = await memFetch(`/memory/list?limit=${MEM_PAGE}&offset=${MEM_OFFSET}&type=${MEM_TYPE}&q=${encodeURIComponent(q)}`);
       const loading = $('mem-loading');
       if (loading) loading.remove();
       $('mem-count').textContent = j.total;
       if (reset && !j.rows.length) {
-        safeHTML(list,  `<div class="memp-empty">${memEmptyText()}</div>`);
+        list.innerHTML = `<div class="memp-empty">${memEmptyText()}</div>`;
       }
       j.rows.forEach(it => list.appendChild(memRow(it)));
       MEM_OFFSET += j.rows.length;
@@ -2091,7 +2057,7 @@
     } catch (e) {
       const loading = $('mem-loading');
       if (loading) loading.remove();
-      safeHTML(list, `<div class="memp-empty">${memEsc(e.message)}</div>`, 'beforeend');
+      list.insertAdjacentHTML('beforeend', `<div class="memp-empty">${memEsc(e.message)}</div>`);
     }
   }
 
@@ -2250,9 +2216,9 @@
       return `${SC_MARK[r.state] || '·'} ${name} ${SC_TEXT[r.state] || r.state}${r.note ? '  · ' + r.note : ''}  ${r.ms}ms`;
     });
     const usable = res.filter(r => r.state === 'ok').map(r => SC_NAME[r.id]);
-    safeHTML(out,  '<pre style="margin:0;white-space:pre-wrap;font-family:inherit">' + lines.join('\n') + '</pre>' +
+    out.innerHTML = '<pre style="margin:0;white-space:pre-wrap;font-family:inherit">' + lines.join('\n') + '</pre>' +
       `<div style="margin-top:8px;opacity:.85">现在能用：${usable.length ? usable.join('、') : '一条都没有 —— 至少填一个 key'}</div>` +
-      `<div style="margin-top:6px;opacity:.7">质量优先/平衡档的首选是订阅通道；订阅开关关着时，能用的最强通道通常就是 DeepSeek。这就是"总是 DeepSeek"的原因。</div>`);
+      `<div style="margin-top:6px;opacity:.7">质量优先/平衡档的首选是订阅通道；订阅开关关着时，能用的最强通道通常就是 DeepSeek。这就是"总是 DeepSeek"的原因。</div>`;
   }
   $('sc-run').onclick = () => probeAll(false);
   $('sc-sub').onclick = () => probeAll(true);
@@ -2260,7 +2226,7 @@
   // ---------- 界面语言 ----------
   const langSel = $('set-lang');
   if (langSel) {
-    safeHTML(langSel,  LANGS.map(([c, n]) => `<option value="${c}">${n}</option>`).join(''));
+    langSel.innerHTML = LANGS.map(([c, n]) => `<option value="${c}">${n}</option>`).join('');
     langSel.value = LANG;
     langSel.addEventListener('change', async () => {
       LANG = langSel.value;
@@ -2357,9 +2323,9 @@
 
   function paintNoteList(items, root) {
     const box = $('note-list');
-    safeHTML(box,  '');
+    box.innerHTML = '';
     if (!items.length) {
-      safeHTML(box,  '<div class="memp-empty">这里还没有笔记。点底部「新建」，或者在对话里点 💾 把回答存成一篇。</div>');
+      box.innerHTML = '<div class="memp-empty">这里还没有笔记。点底部「新建」，或者在对话里点 💾 把回答存成一篇。</div>';
       return;
     }
     const flat = [];
@@ -2378,7 +2344,7 @@
       const j = await noteCall('/vault/list', {});
       paintNoteList(j.notes || [], j.root);
     } catch (e) {
-      safeHTML($('note-list'),  '<div class="memp-empty">读不到笔记库：' + esc(e.message || String(e)) + '<br><br>' + (hostedOn() ? '检查服务器是否在线。' : '检查网关是否在跑（' + CFG.gatewayUrl + '）。') + '</div>');
+      $('note-list').innerHTML = '<div class="memp-empty">读不到笔记库：' + esc(e.message || String(e)) + '<br><br>' + (hostedOn() ? '检查服务器是否在线。' : '检查网关是否在跑（' + CFG.gatewayUrl + '）。') + '</div>';
     }
   }
 
@@ -2440,7 +2406,7 @@
         ? `<div class="nback">↩ 被 ${n.backlinks.length} 篇引用：` +
           n.backlinks.map(b => `<span class="nl" data-note="${esc(b.path.replace(/\.md$/, ''))}">${esc(b.title)}</span>`).join(' · ') + '</div>'
         : '<div class="nback">还没有别的笔记引用它。</div>';
-      safeHTML(v,  `<div class="nbar">
+      v.innerHTML = `<div class="nbar">
           <button data-act="back">← 列表</button>
           <button data-act="edit">✎ 编辑</button>
           <button data-act="append">＋ 追加</button>
@@ -2448,7 +2414,7 @@
           <button data-act="del" style="border-color:#7a3030;color:#e0a0a0">删除</button>
         </div>
         <div class="nmeta">${esc(n.path)} · ${n.size} 字</div>
-        <div class="nbody">${renderNoteBody(n.body)}</div>${back}`);
+        <div class="nbody">${renderNoteBody(n.body)}</div>${back}`;
       v.classList.add('on');
       $('note-list').style.display = 'none';
       $('note-foot').style.display = 'none';
@@ -2479,7 +2445,7 @@
 
   function closeNoteView() {
     $('note-view').classList.remove('on');
-    safeHTML($('note-view'),  '');
+    $('note-view').innerHTML = '';
     $('note-list').style.display = '';
     $('note-foot').style.display = '';
     NOTE_CUR = null;
@@ -2487,12 +2453,12 @@
 
   function editNote(n, appendMode) {
     const v = $('note-view');
-    safeHTML(v,  `<div class="nbar">
+    v.innerHTML = `<div class="nbar">
         <button data-act="save" style="border-color:#2f6fed;color:#a9c7ff">保存</button>
         <button data-act="cancel">取消</button>
       </div>
       <div class="nmeta">${esc(n.path)}${appendMode ? ' · 追加到末尾' : ''}</div>
-      <textarea id="note-editor"></textarea>`);
+      <textarea id="note-editor"></textarea>`;
     const ta = v.querySelector('#note-editor');
     ta.value = appendMode ? '' : (n.body || '');
     if (appendMode) ta.placeholder = LANG === 'zh' ? '写在末尾的内容…（自动空一行）' : 'Text to add at the end…';
@@ -2557,12 +2523,12 @@
         try {
           const j = await noteCall('/vault/search', { q, k: 20 });
           const box = $('note-list');
-          safeHTML(box,  '');
-          if (!(j.hits || []).length) { safeHTML(box,  '<div class="memp-empty">没搜到。换个词试试，或者去「今天」记一条。</div>'); return; }
+          box.innerHTML = '';
+          if (!(j.hits || []).length) { box.innerHTML = '<div class="memp-empty">没搜到。换个词试试，或者去「今天」记一条。</div>'; return; }
           j.hits.forEach(h => {
             const row = document.createElement('div');
             row.className = 'memp-row';
-            safeHTML(row,  `<div class="memp-t">📄 ${esc(h.title)}</div><div class="memp-sub">${esc(h.path)}</div><div class="memp-ex">${esc(h.excerpt || '')}</div>`);
+            row.innerHTML = `<div class="memp-t">📄 ${esc(h.title)}</div><div class="memp-sub">${esc(h.path)}</div><div class="memp-ex">${esc(h.excerpt || '')}</div>`;
             row.onclick = () => openNote(h.path);
             box.appendChild(row);
           });
@@ -2604,7 +2570,7 @@
   function paintAtt() {
     const box = $('att');
     if (!box) return;
-    safeHTML(box,  '');
+    box.innerHTML = '';
     if (ATT.image) {
       const c = document.createElement('div');
       c.className = 'chip';
@@ -2711,7 +2677,7 @@
     acctGo.disabled = true;
     $('acct-state').textContent = isCode ? (LANG === 'zh' ? '正在连接…' : 'Connecting…') : (LANG === 'zh' ? '正在开通…' : 'Setting up…');
     try {
-      // 已有连接码：直接拿它验一次，注册闸门关着也能接上新设备
+      // 已有连接码：直接验一次，注册闸门关着也能接上新设备
       if (isCode) {
         CFG.sbToken = mail; CFG.hosted = true;
         let acc;
@@ -2725,7 +2691,7 @@
         return;
       }
       const r = await serverCall('/account/signup', { method: 'POST', body: { email: mail } });
-      if (!r || !r.token) throw new Error(LANG === 'zh' ? '服务器目前关闭了新设备注册，改用上面那条连接码' : 'this server is not taking new devices — use a connection code instead');
+      if (!r || !r.token) throw new Error(LANG === 'zh' ? '服务器目前关闭了新设备注册，改用连接码' : 'this server is not taking new devices — use a connection code instead');
       CFG.sbToken = r.token; CFG.hosted = true;
       await GM.setValue('sbToken', r.token);
       await GM.setValue('hosted', true);
@@ -2734,11 +2700,18 @@
       await refreshAcct();
       $('settings').classList.remove('on');
       bubble('a', LANG === 'zh'
-        ? '连接好了，全部功能免费开放。\n\n直接问就行 —— 用哪个模型不用你管，服务器会挑当下最省、够用的那条。'
-        : "Connected — everything is free and open.\n\nJust ask. You don't pick a model; the server picks the cheapest one that's good enough.");
+        ? `好了，已经开通，全部功能都开着、永久免费。\n\n直接问就行 —— 用哪个模型不用你管，服务器会挑当下最省、够用的那条。`
+        : `You're in — everything is on, free.\n\nJust ask. You don't pick a model; the server picks the cheapest one that's good enough.`);
     } catch (e) {
       $('acct-state').textContent = (LANG === 'zh' ? '没开通成功：' : 'Failed: ') + (e.message || e);
     } finally { acctGo.disabled = false; }
+  });
+
+  const acctSub = $('acct-sub');
+  if (acctSub) acctSub.addEventListener('click', () => {
+    bubble('a', LANG === 'zh'
+      ? '已经全部免费了，不需要订阅。'
+      : 'Everything is free — no subscription needed.');
   });
 
   const acctOut = $('acct-out');
@@ -2780,8 +2753,6 @@
   // ---------- 发送 ----------
   async function send() {
     if (busy) return;
-    if (!hostedOn()) { paintConnection(); return; }
-    await ensureBase();
     let text = input.value.trim();
     const hasAtt = !!(ATT.image || ATT.files.length);
     if (!text && !hasAtt) return;
@@ -2829,7 +2800,7 @@
 
     const b = bubble('a', '…');
     let answer = '';
-    const paint = () => { safeHTML(b,  md(answer || '…')); msgs.scrollTop = msgs.scrollHeight; };
+    const paint = () => { b.innerHTML = md(answer || '…'); msgs.scrollTop = msgs.scrollHeight; };
 
     let used = null, lastErr = null;
     let searchNote = '';
@@ -2904,7 +2875,7 @@
 
       // ② 需要新鲜事实才走免费网页搜索
       if (SEARCH_ON && (forceSearch || NEEDS_FRESH.test(text))) {
-        safeHTML(b,  '<span style="opacity:.5">搜索中…</span>');
+        b.innerHTML = '<span style="opacity:.5">搜索中…</span>';
         try {
           const sr = await gm({
             method: 'POST',
@@ -2923,7 +2894,7 @@
         } catch (e) {
           // 搜索是增强项，失败就不出声，别把技术噪音塞给用户
         }
-        safeHTML(b,  md('…'));
+        b.innerHTML = md('…');
       }
       searchNote = notes.join(' · ');
 
@@ -2932,7 +2903,7 @@
 
       // === 托管模式：全部交给服务器，客户端不碰任何 key ===
       if (hostedOn()) {
-        safeHTML(b,  '<span style="opacity:.5">思考中…</span>');
+        b.innerHTML = '<span style="opacity:.5">思考中…</span>';
         const ctxMsgs = history.slice(-HISTORY_TURNS * 2).filter(m => m.content);
         const page = { title: document.title || '', text: (lastContext || '').slice(0, 6000) };
         let r;
@@ -2951,11 +2922,11 @@
         } catch (e) {
           b.className = 'm err';
           if (e.status === 402) {
-            safeHTML(b,  md('服务器这会儿没响应，稍后再试一次；或者到设置里填自己的 key 直接用。'));
+            b.innerHTML = md('服务器这会儿没响应，稍后再试一次；或者到设置里填自己的 key 直接用。');
           } else if (e.status === 429) {
-            safeHTML(b,  md('今天的免费额度用完了，明天零点恢复。\n\n急用的话可以等一会儿再试，或者自己填一个 key（设置 → 高级）。'));
+            b.innerHTML = md('今天的免费额度用完了，明天零点恢复。\n\n急用的话可以等一会儿再试，或者自己填一个 key（设置 → 高级）。');
           } else if (e.status === 401) {
-            safeHTML(b,  md('这个设备的登录失效了。\n\n点 ⚙︎ → 「用邮箱重新连接」。'));
+            b.innerHTML = md('这个设备的登录失效了。\n\n点 ⚙︎ → 「用邮箱重新连接」。');
           } else {
             b.textContent = '出错：' + (e.message || e);
           }
@@ -2965,7 +2936,7 @@
         used = { p: r.channel || 'server', m: r.model || '', why: '服务器自动选（' + (r.tier === 'free' ? '免费额度' : r.tier === 'paid' ? '付费兜底' : '本机') + '）' };
         route = { kind: r.kind || 'simple', level: r.level || 2, src: 'server', ms: 0 };
         chainList = (r.tried || []).map(t => ({ m: t.label }));
-        safeHTML(b,  md(answer || '(空回复)'));
+        b.innerHTML = md(answer || '(空回复)');
         const tag0 = document.createElement('div');
         tag0.className = 'tag';
         tag0.textContent = `${r.channel || '服务器'} · ${r.model || ''}${searchNote ? ' · ' + searchNote : ''}${r.saved ? ' · 已入库' : ''}`;
@@ -3012,7 +2983,7 @@
         answer = '';
         try {
           await streamCall(c, text, chunk => { answer += chunk; paint(); }, n => {
-            safeHTML(b,  `<span style="opacity:.5">思考中… ${n} 字</span>`);
+            b.innerHTML = `<span style="opacity:.5">思考中… ${n} 字</span>`;
             msgs.scrollTop = msgs.scrollHeight;
           });
           used = c;
@@ -3040,7 +3011,7 @@
       }
 
       if (used) {
-        safeHTML(b,  md(answer || '(空回复)'));
+        b.innerHTML = md(answer || '(空回复)');
         const tag = document.createElement('div');
         tag.className = 'tag';
         tag.textContent = `${used.p} · ${used.m} · ${used.why}${searchNote ? ' · ' + searchNote : ''}`;
@@ -3091,6 +3062,9 @@
     }
   }
 
+  // ---------- 2026-11-21 George：登录界面彻底删除，不再问邮箱/连接码 ----------
+  let GATE_ASKED = true;   // 恒为 true，任何地方都不会再自动弹登录层
+
   // ---------- 启动 ----------
   (async () => {
     try {
@@ -3106,16 +3080,6 @@
       // 托管模式的登录令牌单独存（不随 cfg 一起被覆盖）
       const tk = await GM.getValue('sbToken', '');
       if (tk) CFG.sbToken = tk;
-      // 带连接码的链接（?k=sb_…）：直通登录并写进 GM 存储。
-      try {
-        const q = new URLSearchParams(location.search);
-        const linked = q.get('k');
-        if (linked && /^sb_[A-Za-z0-9_]+$/.test(linked)) {
-          CFG.sbToken = linked;
-          CFG.hosted = true;
-          await GM.setValue('sbToken', linked);
-        }
-      } catch (_) {}
       const m = await GM.getValue('model', 'auto');
       MODEL_CHOICE = m || 'auto-b';
       if (MODEL_CHOICE === 'gateway' || MODEL_CHOICE === 'auto') MODEL_CHOICE = 'auto-b'; // 旧默认并入平衡档
@@ -3135,20 +3099,8 @@
       panel.style.setProperty('--w', (CFG.panelWidth || 400) + 'px');
     } catch (_) { /* 忽略 */ }
     fillSettings();
-    paintConnection();
+    firstHint();   // hostedOn() 要求有 token，这里只看模式
+    // 2026-11-20：不再一注入就全屏挡门（会挡住正在看的网页，而且以前还点不动）。
+    // 没有连接码时，等用户自己点开面板再问。
   })();
-  }
-
-  mount();
-  keepAliveTimer = window.setInterval(() => {
-    if (unloading) return;
-    const liveHost = document.getElementById('__cola_ai_host__');
-    if (!liveHost || !liveHost.shadowRoot || !liveHost.shadowRoot.querySelector('#fab')) mount();
-  }, 2000);
-  window.addEventListener('unload', () => {
-    unloading = true;
-    if (keepAliveTimer !== null) window.clearInterval(keepAliveTimer);
-    keepAliveTimer = null;
-    cleanupMount();
-  }, { once: true });
 })();
