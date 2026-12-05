@@ -1,1 +1,1 @@
-window.__SB_CUR="https://single-etc-stands-wisdom.trycloudflare.com";
+window.__SB_CUR="https://session-resolve-consultant-iron.trycloudflare.com";
