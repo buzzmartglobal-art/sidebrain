@@ -1,13 +1,13 @@
 {
- "serverBase": "https://thumbnail-association-qualifications-organic.trycloudflare.com",
+ "serverBase": "https://api.trycloudflare.com",
  "trialDays": 0,
  "price": "free while in beta",
- "updated": "2026-12-07T01:41:53.292Z",
+ "updated": "2026-12-07T19:18:33.780Z",
  "free": true,
  "recent": [
+  "https://thumbnail-association-qualifications-organic.trycloudflare.com",
   "https://session-resolve-consultant-iron.trycloudflare.com",
   "https://single-etc-stands-wisdom.trycloudflare.com",
-  "https://entertainment-board-load-interim.trycloudflare.com",
-  "https://interracial-modeling-emerging-clouds.trycloudflare.com"
+  "https://entertainment-board-load-interim.trycloudflare.com"
  ]
 }
