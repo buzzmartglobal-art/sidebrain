@@ -2,7 +2,7 @@
 // @name         Safari AI Sidebar（自用）
 // @description  网页右侧 AI 侧边栏：自带 key 跑 DeepSeek / OpenRouter / Gemini / Anthropic，按任务自动挑最省钱且够用的模型
 // @namespace    cola.local
-// @version 0.31.0   // 2026-11-21 登录界面删除
+// @version 0.34.0   // 2026-11-26 看页面答题 + 引用逐条核对页面原文
 // 版次：构建脚本会把下面这行改成 'free'，生成免费版；'pro' 是全功能版
 // @edition      pro
 // @match        *://*/*
@@ -89,6 +89,15 @@
   let MODEL_CHOICE = 'auto-b';
   let busy = false;
   const history = []; // {role, content}
+  // 同一段对话的身份证：服务端靠它把这段对话粘在同一个模型上，避免换模型后答非所问
+  // 注意 SS 在这一段之后才定义，所以这里只能懒取，不能当场读
+  let THREAD = '';
+  const mkThread = () => 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  function threadId() {
+    if (!THREAD) { THREAD = SS.get('sb_thread', '') || mkThread(); SS.set('sb_thread', THREAD); }
+    return THREAD;
+  }
+  const newThread = () => { THREAD = mkThread(); SS.set('sb_thread', THREAD); };
 
   // ---------- 路由：任务 → 模型 ----------
   const HARD = /(代码|重构|报错|异常|堆栈|算法|证明|推导|架构|设计模式|调试|性能|复杂度|正则|SQL|debug|refactor|stack ?trace|algorithm|prove|architect)/i;
@@ -341,6 +350,7 @@
   let ACCT = null;
   function paintAcct() {
     const st = $('acct-state'); if (!st) return;
+    setTimeout(paintOffline, 0);
     const mail = $('acct-mail-row'), go = $('acct-go'), sub = $('acct-sub-row'), out = $('acct-out');
     if (ACCT && ACCT.plan === 'invalid') {
       st.innerHTML = LANG === 'zh'
@@ -400,6 +410,7 @@
 
   // ---------- 页面取文 ----------
   let lastContext = '';
+  let lastSel = '';
   // 本轮注入的搜索结果（每发一条消息重算）
   let searchBlock = '';
   let SEARCH_ON = true;
@@ -409,19 +420,131 @@
   const NEEDS_FRESH = /(最新|最近|近期|这两天|今天|昨天|本周|本月|今年|新闻|发布|上线|版本|更新|价格|多少钱|汇率|股价|天气|比分|哪家|排行|评测|对比|教程|release|latest|today|price|news)/i;
   // 哪些问句值得回忆一下长期记忆（CortexDB）；默认不查，省延迟
   const NEEDS_RECALL = /(之前|上次|上回|以前|历史|一直|记得|说过|定过|决定的|方案|结论|我们|之前定|曾经)/;
+  function tighten(t) {
+    return String(t || '')
+      .replace(/\u00a0/g, ' ')
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  const JUNK_SEL = '[id*="review"],[id*="carousel"],[class*="carousel"],[data-a-carousel-options],[id*="sponsor"],[id*="similar"],[id*="related"],[id*="sims"],[data-component-type="s-search-result"],[cel_widget_id*="similarities"],[cel_widget_id*="sp_detail"],[data-csa-c-content-id*="carousel"]';
+
   function readPage() {
-    const sel = window.getSelection && String(window.getSelection()).trim();
-    if (sel && sel.length > 40) return sel.slice(0, PAGE_LIMIT);
+    const selRaw = window.getSelection ? String(window.getSelection()).trim() : '';
+    const sel = selRaw.length > 40 ? selRaw.slice(0, 4000) : '';
+    lastSel = sel;
     const root =
       document.querySelector('article') ||
       document.querySelector('main') ||
       document.querySelector('[role="main"]') ||
       document.body;
-    if (!root) return '';
-    const clone = root.cloneNode(true);
-    clone.querySelectorAll('script,style,noscript,nav,footer,header,aside,iframe,svg,form,[aria-hidden="true"]').forEach(n => n.remove());
-    const txt = (clone.innerText || clone.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
-    return txt.slice(0, PAGE_LIMIT);
+    let body = '';
+    if (root) {
+      const clone = root.cloneNode(true);
+      clone.querySelectorAll('script,style,noscript,nav,footer,header,aside,iframe,frame,svg,form,[aria-hidden="true"],#__cola_ai_host__').forEach(n => n.remove());
+      const before = tighten(clone.innerText || clone.textContent || '');
+      // 再削一层：评论、荐品、轮播、广告位——商城页正文里八成噪声都在这儿
+      clone.querySelectorAll(JUNK_SEL).forEach(n => n.remove());
+      let after = tighten(clone.innerText || clone.textContent || '');
+      if (after.length < Math.min(2000, before.length * 0.5)) after = before; // 削过头就退回
+      body = after.slice(0, PAGE_LIMIT);
+    }
+    // 框架页（SAP/CGI 后台、网银、老 OA 一堆这种）：正文全在 frame 里，顶层几乎是空的
+    if (body.length < 300) {
+      const fr = frameText(0, '页面');
+      if (fr.length > body.length) body = fr.slice(0, PAGE_LIMIT);
+    }
+    // 只选中了页面一部分时，选中那段也单列一份，免得它被主干的长度挤掉
+    if (sel && !body.includes(sel.slice(0, 60))) {
+      body = `【我选中的部分】\n${sel}\n\n【页面正文】\n${body}`;
+    }
+    return body;
+  }
+
+  // 同源 frame 递归取正文（跨域会被拦，拦了就跳过）
+  function frameText(depth, path) {
+    const acc = [];
+    let total = 0;
+    const walk = (win, d, p) => {
+      if (d > 3 || total > PAGE_LIMIT) return;
+      try {
+        const doc = win.document;
+        const root = doc.querySelector('article,main,[role="main"]') || doc.body;
+        if (root) {
+          const c = root.cloneNode(true);
+          c.querySelectorAll('script,style,noscript,nav,footer,header,aside,iframe,frame,svg,form,[aria-hidden="true"],#__cola_ai_host__').forEach(n => n.remove());
+          const t = tighten(c.innerText || c.textContent || '');
+          if (t.length > 20) { acc.push(`【${p}】\n${t}`); total += t.length; }
+        }
+        for (let i = 0; i < win.frames.length; i++) {
+          walk(win.frames[i], d + 1, d === 0 ? `框架${i + 1}` : `${p}.${i + 1}`);
+        }
+      } catch (_) { /* 跨域 frame 拿不到就算了 */ }
+    };
+    walk(window, depth || 0, path || '页面');
+    return acc.join('\n\n');
+  }
+
+  // 页面太长：顺序取满预算（跨语言的问题靠词面匹配等于没匹配，别再只送开头），
+  // 后半页里真和问题对得上的段，挤掉尾部补进来
+  // 均匀撒点：整页按窗口等距取样，保证中段（参数、说明、安装步骤）也在里面
+  function sampleEven(text, chars, win) {
+    if (!text) return '';
+    if (chars <= 0) return '';
+    win = win || 700;
+    const n = Math.max(1, Math.floor(chars / win));
+    if (n <= 1 || text.length <= chars) return text.slice(0, chars);
+    const step = Math.max(win, Math.floor((text.length - win) / (n - 1)));
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      const start = Math.min(i * step, Math.max(0, text.length - win));
+      out.push(text.slice(start, start + win));
+    }
+    return out.join('\n…\n');
+  }
+
+  function qTerms(q) {
+    const toks = new Set();
+    const qs = String(q || '');
+    (qs.toLowerCase().match(/[a-z0-9][a-z0-9.+-]{1,}/g) || []).forEach(w => toks.add(w));
+    // 中文按二字切；常见虚词丢掉，免得满页乱命中
+    const STOP = new Set(['这个', '那个', '什么', '怎么', '可以', '一个', '是不', '不是', '还有', '是什', '么样', '为什', '么会', '能不', '不能']);
+    (qs.match(/[\u4e00-\u9fff]{2,}/g) || []).forEach(run => {
+      for (let i = 0; i + 1 < run.length; i++) {
+        const t = run.slice(i, i + 2);
+        if (!STOP.has(t)) toks.add(t);
+      }
+    });
+    return toks;
+  }
+
+  function sliceForQuestion(text, q, budget = 20000) {
+    if (!text) return '';
+    if (text.length <= budget) return text;
+    const HEAD = 6000;
+    const head = text.slice(0, HEAD);
+    const rest = text.slice(HEAD);
+    const left = budget - head.length;
+    const toks = qTerms(q);
+    const parts = [];
+    let used = 0;
+    // ① 关键词命中的段先占位（中文问英文页这一招通常空转，靠 ② 兜）
+    if (toks.size) {
+      const paras = rest.split(/\n{2,}/);
+      for (const p of paras) {
+        if (used > left * 0.5) break;
+        if (p.length < 20) continue;
+        const low = p.toLowerCase();
+        for (const t of toks) {
+          if (low.includes(t)) { parts.push(p); used += p.length + 3; break; }
+        }
+      }
+    }
+    // ② 剩下的预算全长均匀撒点
+    const even = sampleEven(rest, Math.max(0, left - used), 700);
+    return head + (parts.length ? '\n…\n' + parts.join('\n…\n') : '') + (even ? '\n…\n' + even : '');
   }
 
   // ---------- 各家 API ----------
@@ -466,7 +589,8 @@
     const ctx = lastContext;
     const prior = history.slice(-HISTORY_TURNS * 2, -1).map(h => ({ role: h.role, content: h.content }));
     const ctxBlock = ctx ? `以下是当前网页（${location.hostname}）的正文，供参考：\n"""\n${ctx}\n"""\n\n` : '';
-    return [...prior, { role: 'user', content: ctxBlock + searchBlock + userText }];
+    const rule = ctx ? '只依据页面里真实写着的内容下结论；页面里没写的就说「页面里没有这个信息」，不要用常识补。问的和页面无关时照常答。\n\n' : '';
+    return [...prior, { role: 'user', content: ctxBlock + rule + searchBlock + userText }];
   }
 
   class HTTPError extends Error {
@@ -1247,6 +1371,42 @@
     h = h.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
     return h;
   }
+  // ---------- 2026-11-25 George：二级菜单一进去，面板就重建、对话没了 ----------
+  // ① SPA 换路由会把宿主节点拆掉 → 发现不在文档里就挂回去（同一个实例，对话还在）
+  // ② 真整页跳转脚本会重跑 → 把对话和开关状态存在 sessionStorage（同标签页、同站点）
+  const SS = {
+    get(k, d) { try { const v = sessionStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (_) { return d; } },
+    set(k, v) { try { sessionStorage.setItem(k, JSON.stringify(v)); } catch (_) {} },
+  };
+  const saveSession = () => {
+    SS.set('sb_hist', history.slice(-40));
+    SS.set('sb_open', panel && !panel.classList.contains('hidden'));
+  };
+  function restoreSession() {
+    const saved = SS.get('sb_hist', null);
+    if (Array.isArray(saved) && saved.length) {
+      saved.forEach(m => {
+        if (!m || !m.content) return;
+        bubble(m.role === 'user' ? 'u' : 'a', m.content);
+        history.push({ role: m.role === 'user' ? 'user' : 'assistant', content: m.content });
+      });
+      msgs.scrollTop = msgs.scrollHeight;
+    }
+    if (SS.get('sb_open', false)) {
+      // 不调 openPanel()：那个会把光标抢到输入框，返回页面时很不胀
+      panel.classList.remove('hidden');
+      fab.style.display = 'none';
+    }
+  }
+  setInterval(() => {
+    if (!host.isConnected) {
+      const p = document.documentElement || document.body;
+      if (p) p.appendChild(host);
+    }
+  }, 1500);
+  document.addEventListener('visibilitychange', saveSession);
+  window.addEventListener('pagehide', saveSession);
+
   function bubble(role, text, tag) {
     const d = document.createElement('div');
     d.className = `m ${role}`;
@@ -1622,10 +1782,12 @@
 
   function openPanel() {
     busy = false; sendBtn.disabled = false;
+    sendBtn.textContent = LANG === 'zh' ? '发送' : 'Send';
     panel.classList.remove('hidden'); fab.style.display = 'none'; input.focus();
+    try { SS.set('sb_open', true); } catch (_) {}
     // 2026-11-21：登录界面已删除，这里不再弹任何东西
   }
-  function closePanel() { panel.classList.add('hidden'); fab.style.display = 'flex'; }
+  function closePanel() { panel.classList.add('hidden'); fab.style.display = 'flex'; try { SS.set('sb_open', false); } catch (_) {} }
   fab.onclick = openPanel;
 
   // ---------- 手机形态：小精灵 + 划词存入 ----------
@@ -1756,7 +1918,7 @@
     }, { passive: true });
   }
   $('close').onclick = closePanel;
-  $('clear').onclick = () => { history.length = 0; msgs.innerHTML = ''; };
+  $('clear').onclick = () => { history.length = 0; msgs.innerHTML = ''; SS.set('sb_hist', []); newThread(); };
 
   $('gear').onclick = () => {
     $('settings').classList.toggle('on');
@@ -1793,15 +1955,19 @@
   }
   // 第一次用（一个 key 都没填）就把设置打开，并告诉他要做什么
   const hasAnyKey = () => !!(CFG.deepseekKey || CFG.geminiKey || CFG.groqKey || CFG.openrouterKey || CFG.anthropicKey);
-  // 第一次用：托管模式只让他填一个邮箱；自己带 key 的老用户不打扰
-  if (CFG.hosted && !CFG.sbToken) {
-    setTimeout(() => {
-      $('settings').classList.add('on');
-      bubble('a', LANG === 'zh'
-        ? '第一次用，只有一步：**填个邮箱**就开通了，完全免费。\n\n不用信用卡，不用挑模型，不用申请任何 key —— 用哪家模型由服务器决定，坏了自己往下切。'
-        : 'One step to start: **enter your email**. It\'s free.\n\nNo card, no model picking, no API keys. The server chooses the model and falls back on its own if one breaks.');
-    }, 900);
+  // 2026-11-25：这段「第一次用填个邮箱」的残留提示删了 —— 它判断的是启动那一刻的
+  // CFG.sbToken，而 token 是稍后才从 GM 存储里 await 回来的，所以每次都误弹。
+  // 现在不弹任何东西；没连上就在齿轮上亮一个红点，让人自己点进去贴连接码。
+  function paintOffline() {
+    try {
+      const g = $('gear');
+      if (!g) return;
+      const off = !CFG.sbToken;
+      g.textContent = off ? '⚙︎ •' : '⚙︎';
+      g.style.color = off ? '#e0803a' : '';
+    } catch (_) {}
   }
+  setTimeout(paintOffline, 1500);
   setTimeout(refreshTrial, 600);
   bindAttach();
   bindNotes();
@@ -1811,13 +1977,24 @@
   setInterval(() => {
     if (location.href !== lastHref) { lastHref = location.href; capturedThisPage = false; setTimeout(autoCapture, 4000); }
   }, 2000);
-  $('send').onclick = send;
+  $('send').onclick = () => send();
   input.addEventListener('input', () => {
     input.style.height = 'auto';
     input.style.height = Math.min(input.scrollHeight, 140) + 'px';
   });
+  // 2026-11-25 George：中文输入法里回车是「选字确认」，不能当发送
+  let IME_BUSY = false, IME_END_AT = 0;
+  input.addEventListener('compositionstart', () => { IME_BUSY = true; }, true);
+  input.addEventListener('compositionend', () => {
+    IME_BUSY = false;
+    // Safari 有时先 compositionend 再补一次 Enter，留个短窗把它当成选字
+    IME_END_AT = Date.now();
+  }, true);
   input.addEventListener('keydown', e => {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+    if (e.key !== 'Enter' || e.shiftKey) return;
+    if (e.isComposing || IME_BUSY || e.keyCode === 229 || Date.now() - IME_END_AT < 120) return;
+    e.preventDefault();
+    send();
   });
   document.addEventListener('keydown', e => {
     if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'k') {
@@ -2750,15 +2927,61 @@
     bubble('a', '已保存。key 只在本机。');
   };
 
+  // ---------- 2026-11-25 George：思考中也能继续输入，补充的话并进这一轮一起想 ----------
+  let PENDING = [];
+  let BUSY_SINCE = 0;
+  function queueSupplement(raw) {
+    const text = String(raw == null ? '' : raw).trim();
+    if (!text) return;
+    input.value = '';
+    input.style.height = 'auto';
+    if (ATT.image || ATT.files.length) {
+      bubble('a', LANG === 'zh' ? '附件没法中途并进去，这一轮答完再贴给我。' : 'Attachments can\'t join a running turn — send them after this one finishes.');
+    }
+    const ub = bubble('u', text);
+    const t = document.createElement('div');
+    t.className = 'tag';
+    t.textContent = LANG === 'zh' ? '⏳ 等这一轮答完，一起想' : '⏳ queued — joins this turn';
+    ub.appendChild(t);
+    PENDING.push({ text, tag: t });
+  }
+  function flushSupplements() {
+    if (!PENDING.length) return;
+    const items = PENDING;
+    PENDING = [];
+    items.forEach(it => { it.tag.textContent = LANG === 'zh' ? '↪ 已并进这一轮' : '↪ merged into this turn'; });
+    const merged = items.map(it => it.text).join('\n\n');
+    // 不作为新气泡重复上屏（silent），但仍然是一次完整追问，模型能看到刚才的问答
+    setTimeout(() => { if (!busy) send(merged, { silent: true }); }, 60);
+  }
+
+  // 保险：任何一次请求卡住都不能把侧边栏焊死（2026-11-25 实测过一次 busy 永久为 true）
+  setInterval(() => {
+    if (!busy) { BUSY_SINCE = 0; return; }
+    if (!BUSY_SINCE) { BUSY_SINCE = Date.now(); return; }
+    if (Date.now() - BUSY_SINCE > 180000) {
+      BUSY_SINCE = 0;
+      busy = false;
+      sendBtn.textContent = LANG === 'zh' ? '发送' : 'Send';
+      sendBtn.disabled = false;
+      flushSupplements();
+    }
+  }, 5000);
+
   // ---------- 发送 ----------
-  async function send() {
-    if (busy) return;
-    let text = input.value.trim();
+  async function send(override, opts) {
+    // 正在想的时候又发话 → 收下，不丢
+    if (busy) { queueSupplement(override != null ? override : input.value); return; }
+    opts = opts || {};
+    const fromInput = override == null;
+    let text = (fromInput ? input.value : String(override)).trim();
     const hasAtt = !!(ATT.image || ATT.files.length);
     if (!text && !hasAtt) return;
     if (!text && hasAtt) text = ATT.image ? '看看这张图，说说看到什么、有什么要注意的。' : '看看这个文件，说说写了什么、有什么问题。';
-    const forceSearch = /^\/(s|search)\s+/i.test(text);
-    if (forceSearch) text = text.replace(/^\/(s|search)\s+/i, '').trim();
+    // 用户开口要「查一下 / 搜一次 / 核实」就直接去搜，别等关键词撞上 NEEDS_FRESH
+    const ASK_SEARCH = /(搜一下|搜一搜|搜下|查一下|查一查|查查|查一次|帮我查|去查|谷歌|google|百度|必应|bing|联网|上网查|上网搜|网上查|核实一下|验证一下|确认一下|真的吗|属实吗)/i;
+    const forceSearch = /^\/(s|search)\s+/i.test(text) || ASK_SEARCH.test(text);
+    if (/^\/(s|search)\s+/i.test(text)) text = text.replace(/^\/(s|search)\s+/i, '').trim();
     if (!text) return;
 
     // 说“换个模型”时不要花钱去问模型自己，直接给切模型的入口
@@ -2773,18 +2996,21 @@
 
     // 先把消息上屏，用户立刻看得见反应，后面慢也不会像“按钮坏了”
     busy = true;
-    sendBtn.disabled = true;
-    input.value = '';
-    input.style.height = 'auto';
+    BUSY_SINCE = Date.now();
+    sendBtn.textContent = LANG === 'zh' ? '补充' : 'Add';
+    if (fromInput) {
+      input.value = '';
+      input.style.height = 'auto';
+    }
     $('settings').classList.remove('on');
-    const ub = bubble('u', text);
-    if (ATT.image) {
+    const ub = opts.silent ? null : bubble('u', text);
+    if (ub && ATT.image) {
       const im = document.createElement('img');
       im.className = 'attimg';
       im.src = ATT.image.dataUrl;
       ub.insertBefore(im, ub.firstChild);
     }
-    ATT.files.forEach(f => {
+    if (ub) ATT.files.forEach(f => {
       const t = document.createElement('div');
       t.className = 'tag';
       t.textContent = '📄 ' + f.name;
@@ -2797,6 +3023,7 @@
       text += '\n\n' + sentFiles.map(f => `<附件 文件名="${f.name}">\n${f.text}\n</附件>`).join('\n');
     }
     history.push({ role: 'user', content: text });
+    saveSession();
 
     const b = bubble('a', '…');
     let answer = '';
@@ -2886,7 +3113,7 @@
           });
           const sj = JSON.parse(sr.responseText);
           if (sj.results && sj.results.length) {
-            searchBlock += `以下是刚搜到的网页结果（本地免费搜索，${new Date().toLocaleString('zh-CN')}，引用时说清来源域名）：\n` +
+            searchBlock += `以下是刚搜到的网页结果（本地免费搜索，${new Date().toLocaleString('zh-CN')}）。用户要的是外部核实：请优先用这些结果答，并把来源域名/网址写出来；和页面不一致就明确说哪边对。\n` +
               sj.results.map((x, i) => `[${i + 1}] ${x.title}\n${x.url}\n${x.snippet}${x.text ? '\n正文节选：' + x.text : ''}`).join('\n\n') + '\n\n';
             notes.push(`搜索${sj.results.length}条`);
             sj.results.slice(0, 6).forEach(x => sources.push({ title: x.title, url: x.url }));
@@ -2905,18 +3132,25 @@
       if (hostedOn()) {
         b.innerHTML = '<span style="opacity:.5">思考中…</span>';
         const ctxMsgs = history.slice(-HISTORY_TURNS * 2).filter(m => m.content);
-        const page = { title: document.title || '', text: (lastContext || '').slice(0, 6000) };
+        const page = { title: document.title || '', url: location.href, text: sliceForQuestion(lastContext, text), sel: lastSel, thin: (lastContext || '').replace(/\s/g, '').length < 200 };
+        // 搜索结果/笔记/记忆当「参考资料」贴在问题前面：放在 system 里模型老是当废话，放在问题里它就真看了
+        const outMsgs = ctxMsgs.map(m => ({ role: m.role, content: m.content }));
+        if (searchBlock && outMsgs.length) {
+          outMsgs[outMsgs.length - 1] = { role: 'user', content: searchBlock + outMsgs[outMsgs.length - 1].content };
+        }
         let r;
         try {
           r = await serverCall('/v1/chat', {
             method: 'POST',
             body: {
-              messages: ctxMsgs.map(m => ({ role: m.role, content: m.content })),
+              messages: outMsgs,
               image: sentImage,
               files: sentFiles.map(f => ({ name: f.name, text: f.text })),
               url: location.href,
               page,
-              system: getSystem() + (searchBlock ? '\n\n' + searchBlock : ''),
+              thread: threadId(),
+              searched: !!searchBlock,
+              system: getSystem(),
             },
           });
         } catch (e) {
@@ -2932,7 +3166,7 @@
           }
           return;
         }
-        answer = r.text || '';
+        answer = (r.text || '').replace(/<q>([\s\S]*?)<\/q>/g, '「$1」');
         used = { p: r.channel || 'server', m: r.model || '', why: '服务器自动选（' + (r.tier === 'free' ? '免费额度' : r.tier === 'paid' ? '付费兜底' : '本机') + '）' };
         route = { kind: r.kind || 'simple', level: r.level || 2, src: 'server', ms: 0 };
         chainList = (r.tried || []).map(t => ({ m: t.label }));
@@ -2940,6 +3174,19 @@
         const tag0 = document.createElement('div');
         tag0.className = 'tag';
         tag0.textContent = `${r.channel || '服务器'} · ${r.model || ''}${searchNote ? ' · ' + searchNote : ''}${r.saved ? ' · 已入库' : ''}`;
+        if (r.verify) {
+          const vtag = document.createElement('div');
+          vtag.className = 'tag';
+          vtag.style.color = r.verify.bad && r.verify.bad.length ? '#e0803a' : '#6ab04c';
+          vtag.textContent = r.verify.thin
+            ? '⚠ 这一页没抓到正文（框架页 / 需要登录）'
+            : r.verify.bad && r.verify.bad.length
+            ? `⚠ 比对页面：${r.verify.checked} 处核到，${r.verify.bad.length} 处页面里找不到（已标出）`
+            : (r.verify.checked > 0
+              ? `✓ 比对页面：${r.verify.checked} 处引用全部核到${r.verify.repaired ? '（核不过那版已重写）' : ''}`
+              : '○ 比对页面：这条没引用页面原文');
+          b.appendChild(vtag);
+        }
         b.appendChild(tag0);
         addFooter(b, {
           q: text, text: answer, channel: r.channel || 'server', model: r.model || '',
@@ -2948,6 +3195,7 @@
           chain: [r.channel || 'server', ...(r.tried || []).map(x => x.label)],
         });
         history.push({ role: 'assistant', content: answer });
+        saveSession();
         if (PRO_ON && MEMORY_ON) {
           gm({
             method: 'POST',
@@ -3034,6 +3282,7 @@
           chain: chainList.map(c => c.m),
         });
         history.push({ role: 'assistant', content: answer });
+        saveSession();
         // 对话即记：这一轮问了什么、谁答的、答了什么，都进本机记忆
         if (PRO_ON && MEMORY_ON) {
           gm({
@@ -3058,7 +3307,9 @@
       b.textContent = `出错：${e && e.message ? e.message : e}`;
     } finally {
       busy = false;
+      sendBtn.textContent = LANG === 'zh' ? '发送' : 'Send';
       sendBtn.disabled = false;
+      flushSupplements();
     }
   }
 
@@ -3080,6 +3331,7 @@
       // 托管模式的登录令牌单独存（不随 cfg 一起被覆盖）
       const tk = await GM.getValue('sbToken', '');
       if (tk) CFG.sbToken = tk;
+      setTimeout(paintOffline, 200);
       const m = await GM.getValue('model', 'auto');
       MODEL_CHOICE = m || 'auto-b';
       if (MODEL_CHOICE === 'gateway' || MODEL_CHOICE === 'auto') MODEL_CHOICE = 'auto-b'; // 旧默认并入平衡档
@@ -3100,6 +3352,8 @@
     } catch (_) { /* 忽略 */ }
     fillSettings();
     firstHint();   // hostedOn() 要求有 token，这里只看模式
+    restoreSession();   // 二级菜单/整页跳转回来后，把刚才的对话接上
+    saveSession();
     // 2026-11-20：不再一注入就全屏挡门（会挡住正在看的网页，而且以前还点不动）。
     // 没有连接码时，等用户自己点开面板再问。
   })();
