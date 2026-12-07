@@ -802,7 +802,12 @@
     feed.appendChild(wait);
     feed.scrollTop = feed.scrollHeight;
 
-        const payload = {
+        function threadId() {
+      let t = localStorage.getItem('sb_thread') || '';
+      if (!t) { t = 'm' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); localStorage.setItem('sb_thread', t); }
+      return t;
+    }
+    const payload = {
       messages: CHAT.filter(m => m.role === 'user' || m.role === 'assistant').slice(-24).map(m => ({ role: m.role, content: m.text })),
       image: att.image ? { dataUrl: att.image } : null,
       files: att.files,
@@ -811,6 +816,7 @@
       system: getPersona(),
       kind: 'simple',
       level: 1,
+      thread: threadId(),
     };
     if (bookActive() && BOOK.total) {
       const pct = Math.round((BOOK.pos / BOOK.total) * 100);
@@ -971,7 +977,7 @@
 
   /* ---------- 快捷问题 ---------- */
   /* ---------- 版本自检：手机上最烦的就是「你说的功能我没有」 ---------- */
-  const BUILD = '20261121-NOLOGIN';   // 每次上线都要改：遥测靠它分辨你手上是不是新版;
+  const BUILD = '20261207-MTHREAD';   // 每次上线都要改：遥测靠它分辨你手上是不是新版;
   function showUpdateBar() {
     if (document.getElementById('upbar')) return;
     const d = document.createElement('div');
