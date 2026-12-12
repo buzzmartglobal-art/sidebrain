@@ -1,1 +1,1 @@
-window.__SB_CUR="https://heating-futures-blades-median.trycloudflare.com";
+window.__SB_CUR="https://vocals-countries-achievement-storm.trycloudflare.com";
