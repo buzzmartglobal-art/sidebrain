@@ -1,13 +1,13 @@
 {
- "serverBase": "https://parliamentary-hung-wma-actual.trycloudflare.com",
+ "serverBase": "https://controls-stats-carroll-chapter.trycloudflare.com",
  "trialDays": 0,
  "price": "free while in beta",
- "updated": "2026-12-19T06:41:22.548Z",
+ "updated": "2026-12-25T05:37:53.095Z",
  "free": true,
  "recent": [
+  "https://parliamentary-hung-wma-actual.trycloudflare.com",
   "https://vocals-countries-achievement-storm.trycloudflare.com",
   "https://heating-futures-blades-median.trycloudflare.com",
-  "https://api.trycloudflare.com",
-  "https://thumbnail-association-qualifications-organic.trycloudflare.com"
+  "https://api.trycloudflare.com"
  ]
 }
